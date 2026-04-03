@@ -3,14 +3,14 @@
 //  Copyright (C) 2026 Eric Lewis — GPL-3.0-or-later
 //
 //  Features:
-//  - 320x240 grid computed entirely in hardware
-//  - Thousands of generations per second
-//  - D-pad cursor to draw/erase cells
-//  - A = place cell, B = erase cell, X = step, Y = run/pause
-//  - Start = clear, Select = randomize
+//  - 160x120 grid (displayed at 2x2 pixels on 320x240 screen)
+//  - Row-buffer sliding window generation engine
+//  - Proper dual-port BRAM inference (M10K-friendly)
+//  - D-pad cursor, A=place, B=erase, X=step, Y=run/pause
+//  - Start=clear, Select=randomize
 //  - Wrapping edges (toroidal grid)
 //============================================================================
-`default_nettype wire
+`default_nettype none
 
 module core_top (
 input   wire            clk_74a, clk_74b,
@@ -80,8 +80,8 @@ assign dbg_tx=1'bZ; assign user1=1'bZ; assign aux_scl=1'bZ; assign vpll_feed=1'b
 wire [31:0] cmd_bridge_rd_data;
 always @(*) begin
     casex(bridge_addr)
-    32'hF8xxxxxx: bridge_rd_data <= cmd_bridge_rd_data;
-    default:      bridge_rd_data <= 0;
+    32'hF8xxxxxx: bridge_rd_data = cmd_bridge_rd_data;
+    default:      bridge_rd_data = 0;
     endcase
 end
 
@@ -134,7 +134,7 @@ always @(posedge clk_74a) begin
     target_dataslot_getfile <= 0; target_dataslot_openfile <= 0;
 end
 
-// ======== Clock: use template PLL (12.288 MHz) ========
+// ======== Clock: template PLL (12.288 MHz + 90° phase) ========
 wire clk_core, clk_core_90;
 mf_pllbase pll_inst(
     .refclk(clk_74a), .rst(1'b0),
@@ -142,85 +142,139 @@ mf_pllbase pll_inst(
     .locked(pll_core_locked)
 );
 
-// ======== Game of Life Grid (320x240 = 76800 cells) ========
-// Two BRAM buffers: current and next (ping-pong)
-// Each cell = 1 bit, packed 16 cells per word
-// 320x240 / 16 = 4800 words per buffer
+// ======== Grid Parameters ========
+// 160x120 cells, displayed at 2x2 pixels = 320x240
+localparam GW     = 160;
+localparam GH     = 120;
+localparam WCOLS  = GW / 16;  // 10 words per row
+localparam WORDS  = WCOLS * GH; // 1200 words per grid
 
-// Grid dimensions
-localparam GW = 320;
-localparam GH = 240;
-localparam WORDS = (GW * GH) / 16; // 4800
+// ======== Dual-Port BRAM — Grid A & Grid B ========
+// Structured for M10K inference: 1 read addr + 1 write addr per clock
+//
+// Port A = read (video during active, generation during vblank)
+// Port B = write (generation writes during vblank, user edits during active)
 
-// Dual-port BRAM for two grids
 reg [15:0] grid_a [0:WORDS-1];
 reg [15:0] grid_b [0:WORDS-1];
-reg        active_buf = 0; // 0 = grid_a is current, 1 = grid_b is current
 
-// ======== Video Timing (320x240 @ ~60Hz) ========
+// Grid A read port
+reg [10:0] ga_rd_addr;
+reg [15:0] ga_rd_data;
+always @(posedge clk_core) begin
+    ga_rd_data <= grid_a[ga_rd_addr];
+end
+
+// Grid A write port
+reg [10:0] ga_wr_addr;
+reg [15:0] ga_wr_data;
+reg        ga_wr_en;
+always @(posedge clk_core) begin
+    if (ga_wr_en) grid_a[ga_wr_addr] <= ga_wr_data;
+end
+
+// Grid B read port
+reg [10:0] gb_rd_addr;
+reg [15:0] gb_rd_data;
+always @(posedge clk_core) begin
+    gb_rd_data <= grid_b[gb_rd_addr];
+end
+
+// Grid B write port
+reg [10:0] gb_wr_addr;
+reg [15:0] gb_wr_data;
+reg        gb_wr_en;
+always @(posedge clk_core) begin
+    if (gb_wr_en) grid_b[gb_wr_addr] <= gb_wr_data;
+end
+
+reg active_buf = 0; // 0 = grid_a is current display, 1 = grid_b
+
+// ======== Video Timing (320x240 @ ~60Hz from 12.288 MHz) ========
+// H: 400 total (320 active + 80 blanking)
+// V: 512 total (240 active + 272 blanking)
+// Frame rate: 12288000 / (400*512) = ~60 Hz
 localparam H_ACTIVE = 10'd320;
-localparam H_BPORCH = 10'd10;
-localparam H_TOTAL  = 10'd400;
+localparam H_FP     = 10'd8;
+localparam H_SYNC   = 10'd32;
+localparam H_BP     = 10'd40;
+localparam H_TOTAL  = H_ACTIVE + H_FP + H_SYNC + H_BP; // 400
 localparam V_ACTIVE = 10'd240;
-localparam V_BPORCH = 10'd10;
-localparam V_TOTAL  = 10'd512;
+localparam V_FP     = 10'd3;
+localparam V_SYNC   = 10'd6;
+localparam V_BP     = 10'd263;
+localparam V_TOTAL  = V_ACTIVE + V_FP + V_SYNC + V_BP; // 512
 
 reg [9:0] h_cnt = 0, v_cnt = 0;
-reg       vid_vs, vid_hs, vid_de;
+wire h_active = (h_cnt < H_ACTIVE);
+wire v_active = (v_cnt < V_ACTIVE);
+wire h_sync   = (h_cnt >= H_ACTIVE + H_FP) && (h_cnt < H_ACTIVE + H_FP + H_SYNC);
+wire v_sync   = (v_cnt >= V_ACTIVE + V_FP) && (v_cnt < V_ACTIVE + V_FP + V_SYNC);
+wire in_vblank = !v_active;
 
 assign video_rgb_clock    = clk_core;
 assign video_rgb_clock_90 = clk_core_90;
 assign video_skip = 1'b0;
 
 always @(posedge clk_core) begin
-    vid_de <= 0; vid_vs <= 0; vid_hs <= 0;
-
-    h_cnt <= h_cnt + 1'd1;
     if (h_cnt == H_TOTAL - 1) begin
         h_cnt <= 0;
-        v_cnt <= v_cnt + 1'd1;
         if (v_cnt == V_TOTAL - 1) v_cnt <= 0;
+        else v_cnt <= v_cnt + 1'd1;
+    end else
+        h_cnt <= h_cnt + 1'd1;
+end
+
+// ======== Video Display ========
+// Each cell is 2x2 pixels. Cell (cx, cy) maps to pixels (cx*2, cy*2)..(cx*2+1, cy*2+1)
+wire [7:0] pixel_x = h_cnt[8:1]; // 0..159 cell X (h_cnt / 2)
+wire [6:0] pixel_y = v_cnt[7:1]; // 0..119 cell Y (v_cnt / 2)
+wire [10:0] vid_word_addr = pixel_y * WCOLS + pixel_x[7:4];
+wire [3:0]  vid_bit = pixel_x[3:0];
+
+// Video read: drive read address for the current buffer
+// Read happens on BRAM read port — 1 cycle latency
+reg [15:0] vid_word;
+reg        vid_de_r, vid_hs_r, vid_vs_r;
+
+always @(posedge clk_core) begin
+    // Pipeline: set read address, get data next cycle
+    if (h_active && v_active) begin
+        if (active_buf) gb_rd_addr <= vid_word_addr;
+        else            ga_rd_addr <= vid_word_addr;
     end
 
-    if (h_cnt == 0 && v_cnt == 0) vid_vs <= 1;
-    if (h_cnt == 3) vid_hs <= 1;
-    if (h_cnt >= H_BPORCH && h_cnt < H_ACTIVE + H_BPORCH &&
-        v_cnt >= V_BPORCH && v_cnt < V_ACTIVE + V_BPORCH)
-        vid_de <= 1;
+    // Latch read data (1 cycle behind address)
+    vid_word <= active_buf ? gb_rd_data : ga_rd_data;
+
+    // Sync signals (delayed to match data pipeline)
+    vid_de_r <= h_active & v_active;
+    vid_hs_r <= h_sync;
+    vid_vs_r <= v_sync;
 end
 
-// Read current cell for video display
-wire [8:0] disp_x = h_cnt - H_BPORCH;
-wire [7:0] disp_y = v_cnt - V_BPORCH;
-wire [12:0] disp_word_addr = (disp_y * (GW/16)) + disp_x[8:4];
-wire [3:0]  disp_bit = disp_x[3:0];
+wire cell_alive = vid_word[vid_bit];
 
-reg [15:0] disp_word;
+// Cursor display
+reg [7:0] cur_x = 80;  // cell coordinates (0..159)
+reg [6:0] cur_y = 60;  // cell coordinates (0..119)
+// Delayed pixel coords to match vid_word pipeline
+reg [7:0] disp_cx;
+reg [6:0] disp_cy;
 always @(posedge clk_core) begin
-    if (active_buf)
-        disp_word <= grid_b[disp_word_addr];
-    else
-        disp_word <= grid_a[disp_word_addr];
+    disp_cx <= pixel_x;
+    disp_cy <= pixel_y;
 end
 
-wire cell_alive = disp_word[disp_bit];
+wire on_cursor = (disp_cx == cur_x) && (disp_cy == cur_y);
 
-// Cursor
-reg [8:0] cur_x = 160;
-reg [7:0] cur_y = 120;
-wire on_cursor = (disp_x == cur_x && disp_y == cur_y) ||
-                 (disp_x == cur_x+1 && disp_y == cur_y) ||
-                 (disp_x == cur_x && disp_y == cur_y+1) ||
-                 (disp_x == cur_x+1 && disp_y == cur_y+1);
-
-// Color output
-wire [23:0] cell_color = cell_alive ? 24'h00FF88 : 24'h001100; // green on dark
+wire [23:0] cell_color   = cell_alive ? 24'h00FF88 : 24'h001100;
 wire [23:0] cursor_color = 24'hFFFFFF;
 
-assign video_rgb = vid_de ? (on_cursor ? cursor_color : cell_color) : 24'd0;
-assign video_de  = vid_de;
-assign video_vs  = vid_vs;
-assign video_hs  = vid_hs;
+assign video_rgb = vid_de_r ? (on_cursor ? cursor_color : cell_color) : 24'd0;
+assign video_de  = vid_de_r;
+assign video_vs  = vid_vs_r;
+assign video_hs  = vid_hs_r;
 
 // ======== Audio (silence) ========
 assign audio_mclk = 0;
@@ -229,214 +283,358 @@ assign audio_lrck = 0;
 
 // ======== Input ========
 reg running = 0;
-reg [19:0] move_timer = 0;
-reg [19:0] gen_timer = 0;
+reg step_req = 0;
+reg clear_req = 0;
+reg randomize_req = 0;
 
-// Button edge detection
+reg [17:0] move_timer = 0;
 reg [15:0] prev_keys;
 wire [15:0] keys = cont1_key[15:0];
 wire [15:0] key_press = keys & ~prev_keys;
+
+// User cell edit request (from input, applied via BRAM write port)
+reg        user_wr_pending = 0;
+reg [10:0] user_wr_addr;
+reg [3:0]  user_wr_bit;
+reg        user_wr_val;
 
 always @(posedge clk_core) begin
     prev_keys <= keys;
     move_timer <= move_timer + 1'd1;
 
-    // Cursor movement (throttled)
+    // Cursor movement (throttled ~46 Hz at 12.288 MHz)
     if (move_timer == 0) begin
-        if (keys[0] && cur_y > 0)       cur_y <= cur_y - 1'd1; // up
-        if (keys[1] && cur_y < GH-2)    cur_y <= cur_y + 1'd1; // down
-        if (keys[2] && cur_x > 0)       cur_x <= cur_x - 1'd1; // left
-        if (keys[3] && cur_x < GW-2)    cur_x <= cur_x + 1'd1; // right
+        if (keys[0]) cur_y <= (cur_y == 0)    ? 7'(GH-1) : cur_y - 7'd1; // up
+        if (keys[1]) cur_y <= (cur_y == GH-1) ? 7'd0     : cur_y + 7'd1; // down
+        if (keys[2]) cur_x <= (cur_x == 0)    ? 8'(GW-1) : cur_x - 8'd1; // left
+        if (keys[3]) cur_x <= (cur_x == GW-1) ? 8'd0     : cur_x + 8'd1; // right
     end
 
-    // Place cell (A button)
-    if (keys[4]) begin
-        if (active_buf)
-            grid_b[(cur_y * (GW/16)) + cur_x[8:4]][cur_x[3:0]] <= 1'b1;
-        else
-            grid_a[(cur_y * (GW/16)) + cur_x[8:4]][cur_x[3:0]] <= 1'b1;
+    // Place cell (A) / Erase cell (B)
+    if ((keys[4] || keys[5]) && !user_wr_pending) begin
+        user_wr_pending <= 1;
+        user_wr_addr <= cur_y * WCOLS + (cur_x >> 4);
+        user_wr_bit  <= cur_x[3:0];
+        user_wr_val  <= keys[4]; // A=1, B=0
     end
 
-    // Erase cell (B button)
-    if (keys[5]) begin
-        if (active_buf)
-            grid_b[(cur_y * (GW/16)) + cur_x[8:4]][cur_x[3:0]] <= 1'b0;
-        else
-            grid_a[(cur_y * (GW/16)) + cur_x[8:4]][cur_x[3:0]] <= 1'b0;
-    end
+    // Step (X)
+    if (key_press[6]) step_req <= 1;
 
-    // Run/Pause (Y button)
+    // Run/Pause (Y)
     if (key_press[7]) running <= ~running;
 
     // Clear (Start)
     if (key_press[15]) begin
         running <= 0;
-        // Clear is handled in the generation engine below
         clear_req <= 1;
     end
 
     // Randomize (Select)
-    if (key_press[14]) begin
-        randomize_req <= 1;
-    end
+    if (key_press[14]) randomize_req <= 1;
 end
 
-reg clear_req = 0;
-reg randomize_req = 0;
-
 // ======== Generation Engine ========
-// Compute next generation during vblank
-// Process one row at a time during vblank period
+// Uses row-buffer sliding window: caches 3 rows in registers,
+// reads 1 word per clock from BRAM, processes 16 cells at a time.
+//
+// Only runs during vblank, so BRAM read port is free (video doesn't need it).
 
-reg [2:0] gen_state = 0;
-reg [8:0] gen_x;
-reg [7:0] gen_y;
-reg [15:0] lfsr = 16'hACE1; // for randomization
+localparam [3:0] S_IDLE      = 0,
+                 S_LOAD_INIT = 1,  // Load first 2 rows into buffers
+                 S_LOAD_NEXT = 2,  // Load next row
+                 S_COMPUTE   = 3,  // Process word columns
+                 S_WRITE     = 4,  // Write result word
+                 S_ADVANCE   = 5,  // Move to next row
+                 S_SWAP      = 6,  // Swap buffers
+                 S_CLEAR     = 7,  // Clear grid
+                 S_RANDOM    = 8,  // Randomize grid
+                 S_USER_RD   = 9,  // Read word for user edit
+                 S_USER_WR   = 10; // Write modified word
 
-localparam GEN_IDLE    = 0;
-localparam GEN_READ    = 1;
-localparam GEN_COMPUTE = 2;
-localparam GEN_WRITE   = 3;
-localparam GEN_NEXT    = 4;
-localparam GEN_CLEAR   = 5;
-localparam GEN_RANDOM  = 6;
-localparam GEN_DONE    = 7;
+reg [3:0]  gen_state = S_IDLE;
+reg [6:0]  gen_row;        // current row being processed (0..GH-1)
+reg [3:0]  gen_col;        // current word column (0..WCOLS-1)
+reg [3:0]  load_col;       // column counter for row loading
+reg [1:0]  load_phase;     // which row we're loading (0=prev, 1=curr, 2=next)
 
-// Read a cell from the current grid (with wrapping)
-function get_cell;
-    input [15:0] mem [0:WORDS-1];
-    input signed [9:0] x;
-    input signed [8:0] y;
-    reg [8:0] wx;
-    reg [7:0] wy;
-    begin
-        wx = (x < 0) ? x + GW : (x >= GW) ? x - GW : x;
-        wy = (y < 0) ? y + GH : (y >= GH) ? y - GH : y;
-        get_cell = mem[(wy * (GW/16)) + wx[8:4]][wx[3:0]];
-    end
-endfunction
+// Row buffers: 10 words of 16 bits each
+reg [15:0] row_prev [0:WCOLS-1];
+reg [15:0] row_curr [0:WCOLS-1];
+reg [15:0] row_next [0:WCOLS-1];
 
-reg [3:0] neighbor_count;
-reg       center_cell;
-reg       new_cell;
-
-always @(posedge clk_core) begin
-    // LFSR for randomization
+// LFSR for randomization
+reg [15:0] lfsr = 16'hACE1;
+always @(posedge clk_core)
     lfsr <= {lfsr[14:0], lfsr[15] ^ lfsr[14] ^ lfsr[12] ^ lfsr[3]};
 
+// Compute 16 cells in parallel from 3 rows of data
+// For word column C, we need words C-1, C, C+1 from each of the 3 rows
+wire [15:0] compute_result;
+
+// Grab the 3x3 word neighborhood from row buffers
+reg [15:0] wp_l, wp_c, wp_r; // prev row: left, center, right words
+reg [15:0] wc_l, wc_c, wc_r; // curr row: left, center, right words
+reg [15:0] wn_l, wn_c, wn_r; // next row: left, center, right words
+
+// Compute neighbor count for each of the 16 bits in the center word
+// For bit i in wc_c:
+//   neighbors are bits (i-1, i, i+1) from wp_c, wc_c, wn_c
+//   plus bits from adjacent words at the boundaries (i=0 needs left word bit 15,
+//   i=15 needs right word bit 0)
+genvar gi;
+generate
+    for (gi = 0; gi < 16; gi = gi + 1) begin : gen_cells
+        // Left neighbor bit index
+        wire p_left  = (gi == 0) ? wp_l[15] : wp_c[gi-1];
+        wire p_cent  = wp_c[gi];
+        wire p_right = (gi == 15) ? wp_r[0] : wp_c[gi+1];
+
+        wire c_left  = (gi == 0) ? wc_l[15] : wc_c[gi-1];
+        // c_cent = wc_c[gi] is the cell itself
+        wire c_right = (gi == 15) ? wc_r[0] : wc_c[gi+1];
+
+        wire n_left  = (gi == 0) ? wn_l[15] : wn_c[gi-1];
+        wire n_cent  = wn_c[gi];
+        wire n_right = (gi == 15) ? wn_r[0] : wn_c[gi+1];
+
+        // Count neighbors (0..8)
+        wire [3:0] count = {3'd0, p_left}  + {3'd0, p_cent}  + {3'd0, p_right}
+                         + {3'd0, c_left}                     + {3'd0, c_right}
+                         + {3'd0, n_left}  + {3'd0, n_cent}  + {3'd0, n_right};
+
+        // Conway's rules
+        assign compute_result[gi] = (wc_c[gi] && (count == 4'd2 || count == 4'd3)) ||
+                                    (!wc_c[gi] && count == 4'd3);
+    end
+endgenerate
+
+// Source/destination grid helpers
+wire [10:0] src_rd_addr_calc = gen_row * WCOLS + load_col;
+
+// Read word from source grid for user edit
+reg [15:0] user_rd_word;
+
+always @(posedge clk_core) begin
+    ga_wr_en <= 0;
+    gb_wr_en <= 0;
+
     case (gen_state)
-    GEN_IDLE: begin
+    S_IDLE: begin
         if (clear_req) begin
-            gen_x <= 0; gen_y <= 0;
-            gen_state <= GEN_CLEAR;
             clear_req <= 0;
+            gen_state <= S_CLEAR;
+            gen_row <= 0;
+            gen_col <= 0;
         end
         else if (randomize_req) begin
-            gen_x <= 0; gen_y <= 0;
-            gen_state <= GEN_RANDOM;
             randomize_req <= 0;
+            gen_state <= S_RANDOM;
+            gen_row <= 0;
+            gen_col <= 0;
         end
-        else if (running && vid_vs) begin
-            // Start new generation at vsync
-            gen_x <= 0; gen_y <= 0;
-            gen_state <= GEN_READ;
+        else if (user_wr_pending) begin
+            // Read-modify-write for user cell edit
+            gen_state <= S_USER_RD;
+            if (active_buf) gb_rd_addr <= user_wr_addr;
+            else            ga_rd_addr <= user_wr_addr;
+        end
+        else if ((running || step_req) && in_vblank && v_cnt == V_ACTIVE) begin
+            // Start generation at first vblank line
+            step_req <= 0;
+            gen_row <= 0;
+            load_col <= 0;
+            load_phase <= 0;
+            gen_state <= S_LOAD_INIT;
         end
     end
 
-    GEN_READ: begin
-        // Count neighbors
-        if (active_buf) begin
-            center_cell <= grid_b[(gen_y * (GW/16)) + gen_x[8:4]][gen_x[3:0]];
-            neighbor_count <=
-                grid_b[((gen_y>0?gen_y-1:GH-1) * (GW/16)) + (gen_x>0?gen_x-1:GW-1) >> 4][(gen_x>0?gen_x-1:GW-1) & 4'hF] +
-                grid_b[((gen_y>0?gen_y-1:GH-1) * (GW/16)) + gen_x[8:4]][gen_x[3:0]] +
-                grid_b[((gen_y>0?gen_y-1:GH-1) * (GW/16)) + (gen_x<GW-1?gen_x+1:0) >> 4][(gen_x<GW-1?gen_x+1:0) & 4'hF] +
-                grid_b[(gen_y * (GW/16)) + (gen_x>0?gen_x-1:GW-1) >> 4][(gen_x>0?gen_x-1:GW-1) & 4'hF] +
-                grid_b[(gen_y * (GW/16)) + (gen_x<GW-1?gen_x+1:0) >> 4][(gen_x<GW-1?gen_x+1:0) & 4'hF] +
-                grid_b[((gen_y<GH-1?gen_y+1:0) * (GW/16)) + (gen_x>0?gen_x-1:GW-1) >> 4][(gen_x>0?gen_x-1:GW-1) & 4'hF] +
-                grid_b[((gen_y<GH-1?gen_y+1:0) * (GW/16)) + gen_x[8:4]][gen_x[3:0]] +
-                grid_b[((gen_y<GH-1?gen_y+1:0) * (GW/16)) + (gen_x<GW-1?gen_x+1:0) >> 4][(gen_x<GW-1?gen_x+1:0) & 4'hF];
-        end else begin
-            center_cell <= grid_a[(gen_y * (GW/16)) + gen_x[8:4]][gen_x[3:0]];
-            neighbor_count <=
-                grid_a[((gen_y>0?gen_y-1:GH-1) * (GW/16)) + (gen_x>0?gen_x-1:GW-1) >> 4][(gen_x>0?gen_x-1:GW-1) & 4'hF] +
-                grid_a[((gen_y>0?gen_y-1:GH-1) * (GW/16)) + gen_x[8:4]][gen_x[3:0]] +
-                grid_a[((gen_y>0?gen_y-1:GH-1) * (GW/16)) + (gen_x<GW-1?gen_x+1:0) >> 4][(gen_x<GW-1?gen_x+1:0) & 4'hF] +
-                grid_a[(gen_y * (GW/16)) + (gen_x>0?gen_x-1:GW-1) >> 4][(gen_x>0?gen_x-1:GW-1) & 4'hF] +
-                grid_a[(gen_y * (GW/16)) + (gen_x<GW-1?gen_x+1:0) >> 4][(gen_x<GW-1?gen_x+1:0) & 4'hF] +
-                grid_a[((gen_y<GH-1?gen_y+1:0) * (GW/16)) + (gen_x>0?gen_x-1:GW-1) >> 4][(gen_x>0?gen_x-1:GW-1) & 4'hF] +
-                grid_a[((gen_y<GH-1?gen_y+1:0) * (GW/16)) + gen_x[8:4]][gen_x[3:0]] +
-                grid_a[((gen_y<GH-1?gen_y+1:0) * (GW/16)) + (gen_x<GW-1?gen_x+1:0) >> 4][(gen_x<GW-1?gen_x+1:0) & 4'hF];
-        end
-        gen_state <= GEN_COMPUTE;
-    end
-
-    GEN_COMPUTE: begin
-        // Conway's rules:
-        // Alive + 2 or 3 neighbors → stays alive
-        // Dead + exactly 3 neighbors → becomes alive
-        // Everything else → dead
-        new_cell <= (center_cell && (neighbor_count == 2 || neighbor_count == 3)) ||
-                    (!center_cell && neighbor_count == 3);
-        gen_state <= GEN_WRITE;
-    end
-
-    GEN_WRITE: begin
-        // Write to the OTHER buffer
-        if (active_buf)
-            grid_a[(gen_y * (GW/16)) + gen_x[8:4]][gen_x[3:0]] <= new_cell;
-        else
-            grid_b[(gen_y * (GW/16)) + gen_x[8:4]][gen_x[3:0]] <= new_cell;
-        gen_state <= GEN_NEXT;
-    end
-
-    GEN_NEXT: begin
-        if (gen_x < GW - 1) begin
-            gen_x <= gen_x + 1'd1;
-            gen_state <= GEN_READ;
-        end else begin
-            gen_x <= 0;
-            if (gen_y < GH - 1) begin
-                gen_y <= gen_y + 1'd1;
-                gen_state <= GEN_READ;
-            end else begin
-                // Generation complete — swap buffers
-                active_buf <= ~active_buf;
-                gen_state <= GEN_DONE;
+    // ---- Load initial rows (prev=row GH-1 for wrap, curr=row 0) ----
+    S_LOAD_INIT: begin
+        // Issue read addresses for source grid
+        case (load_phase)
+        0: begin // Loading prev row (GH-1 for wrap)
+            if (active_buf) gb_rd_addr <= (GH - 1) * WCOLS + load_col;
+            else            ga_rd_addr <= (GH - 1) * WCOLS + load_col;
+            if (load_col > 0) row_prev[load_col - 1] <= active_buf ? gb_rd_data : ga_rd_data;
+            load_col <= load_col + 1'd1;
+            if (load_col == WCOLS) begin
+                row_prev[WCOLS-1] <= active_buf ? gb_rd_data : ga_rd_data;
+                load_col <= 0;
+                load_phase <= 1;
             end
         end
+        1: begin // Loading curr row (0)
+            if (active_buf) gb_rd_addr <= load_col;
+            else            ga_rd_addr <= load_col;
+            if (load_col > 0) row_curr[load_col - 1] <= active_buf ? gb_rd_data : ga_rd_data;
+            load_col <= load_col + 1'd1;
+            if (load_col == WCOLS) begin
+                row_curr[WCOLS-1] <= active_buf ? gb_rd_data : ga_rd_data;
+                load_col <= 0;
+                load_phase <= 2;
+            end
+        end
+        2: begin // Loading next row (1)
+            if (active_buf) gb_rd_addr <= 1 * WCOLS + load_col;
+            else            ga_rd_addr <= 1 * WCOLS + load_col;
+            if (load_col > 0) row_next[load_col - 1] <= active_buf ? gb_rd_data : ga_rd_data;
+            load_col <= load_col + 1'd1;
+            if (load_col == WCOLS) begin
+                row_next[WCOLS-1] <= active_buf ? gb_rd_data : ga_rd_data;
+                gen_col <= 0;
+                gen_state <= S_COMPUTE;
+            end
+        end
+        default: ;
+        endcase
     end
 
-    GEN_CLEAR: begin
-        // Clear both buffers
-        grid_a[(gen_y * (GW/16)) + gen_x[8:4]] <= 0;
-        grid_b[(gen_y * (GW/16)) + gen_x[8:4]] <= 0;
-        if (gen_x[3:0] == 4'hF) begin
-            if (gen_x >= GW - 16) begin
-                gen_x <= 0;
-                if (gen_y >= GH - 1) gen_state <= GEN_DONE;
-                else gen_y <= gen_y + 1'd1;
-            end else gen_x <= gen_x + 5'd16;
-        end else gen_x <= {gen_x[8:4], 4'hF};
+    // ---- Process word columns for current row ----
+    S_COMPUTE: begin
+        // Load 3x3 word neighborhood from row buffers
+        wp_l <= row_prev[(gen_col == 0) ? WCOLS-1 : gen_col-1];
+        wp_c <= row_prev[gen_col];
+        wp_r <= row_prev[(gen_col == WCOLS-1) ? 0 : gen_col+1];
+        wc_l <= row_curr[(gen_col == 0) ? WCOLS-1 : gen_col-1];
+        wc_c <= row_curr[gen_col];
+        wc_r <= row_curr[(gen_col == WCOLS-1) ? 0 : gen_col+1];
+        wn_l <= row_next[(gen_col == 0) ? WCOLS-1 : gen_col-1];
+        wn_c <= row_next[gen_col];
+        wn_r <= row_next[(gen_col == WCOLS-1) ? 0 : gen_col+1];
+        gen_state <= S_WRITE;
     end
 
-    GEN_RANDOM: begin
-        if (active_buf)
-            grid_b[(gen_y * (GW/16)) + gen_x[8:4]][gen_x[3:0]] <= lfsr[0];
-        else
-            grid_a[(gen_y * (GW/16)) + gen_x[8:4]][gen_x[3:0]] <= lfsr[0];
-        if (gen_x < GW - 1) begin
-            gen_x <= gen_x + 1'd1;
+    S_WRITE: begin
+        // Write compute_result to destination grid
+        if (active_buf) begin
+            ga_wr_addr <= gen_row * WCOLS + gen_col;
+            ga_wr_data <= compute_result;
+            ga_wr_en   <= 1;
         end else begin
-            gen_x <= 0;
-            if (gen_y < GH - 1) gen_y <= gen_y + 1'd1;
-            else gen_state <= GEN_DONE;
+            gb_wr_addr <= gen_row * WCOLS + gen_col;
+            gb_wr_data <= compute_result;
+            gb_wr_en   <= 1;
+        end
+
+        if (gen_col < WCOLS - 1) begin
+            gen_col <= gen_col + 1'd1;
+            gen_state <= S_COMPUTE;
+        end else begin
+            gen_state <= S_ADVANCE;
         end
     end
 
-    GEN_DONE: begin
-        gen_state <= GEN_IDLE;
+    // ---- Advance to next row ----
+    S_ADVANCE: begin
+        if (gen_row == GH - 1) begin
+            // Done — swap buffers
+            gen_state <= S_SWAP;
+        end else begin
+            gen_row <= gen_row + 1'd1;
+            // Shift row buffers: prev=curr, curr=next, load new next
+            for (int i = 0; i < WCOLS; i = i + 1) begin
+                row_prev[i] <= row_curr[i];
+                row_curr[i] <= row_next[i];
+            end
+            load_col <= 0;
+            gen_state <= S_LOAD_NEXT;
+        end
     end
+
+    // ---- Load next row into row_next buffer ----
+    S_LOAD_NEXT: begin
+        // Next row index with wrapping
+        // gen_row was already incremented in S_ADVANCE
+        if (active_buf)
+            gb_rd_addr <= ((gen_row == GH-1) ? 11'd0 : (gen_row + 1) * WCOLS) + load_col;
+        else
+            ga_rd_addr <= ((gen_row == GH-1) ? 11'd0 : (gen_row + 1) * WCOLS) + load_col;
+
+        if (load_col > 0)
+            row_next[load_col - 1] <= active_buf ? gb_rd_data : ga_rd_data;
+
+        load_col <= load_col + 1'd1;
+        if (load_col == WCOLS) begin
+            row_next[WCOLS-1] <= active_buf ? gb_rd_data : ga_rd_data;
+            gen_col <= 0;
+            gen_state <= S_COMPUTE;
+        end
+    end
+
+    S_SWAP: begin
+        active_buf <= ~active_buf;
+        gen_state <= S_IDLE;
+    end
+
+    // ---- Clear both grids ----
+    S_CLEAR: begin
+        ga_wr_addr <= gen_row * WCOLS + gen_col;
+        ga_wr_data <= 16'd0;
+        ga_wr_en   <= 1;
+        gb_wr_addr <= gen_row * WCOLS + gen_col;
+        gb_wr_data <= 16'd0;
+        gb_wr_en   <= 1;
+
+        if (gen_col < WCOLS - 1)
+            gen_col <= gen_col + 1'd1;
+        else begin
+            gen_col <= 0;
+            if (gen_row < GH - 1)
+                gen_row <= gen_row + 1'd1;
+            else
+                gen_state <= S_IDLE;
+        end
+    end
+
+    // ---- Randomize current grid ----
+    S_RANDOM: begin
+        if (active_buf) begin
+            gb_wr_addr <= gen_row * WCOLS + gen_col;
+            gb_wr_data <= lfsr;
+            gb_wr_en   <= 1;
+        end else begin
+            ga_wr_addr <= gen_row * WCOLS + gen_col;
+            ga_wr_data <= lfsr;
+            ga_wr_en   <= 1;
+        end
+
+        if (gen_col < WCOLS - 1)
+            gen_col <= gen_col + 1'd1;
+        else begin
+            gen_col <= 0;
+            if (gen_row < GH - 1)
+                gen_row <= gen_row + 1'd1;
+            else
+                gen_state <= S_IDLE;
+        end
+    end
+
+    // ---- User cell edit: read-modify-write ----
+    S_USER_RD: begin
+        // Data available next cycle from BRAM read
+        user_rd_word <= active_buf ? gb_rd_data : ga_rd_data;
+        gen_state <= S_USER_WR;
+    end
+
+    S_USER_WR: begin
+        reg [15:0] mod_word;
+        user_wr_pending <= 0;
+        mod_word = user_rd_word;
+        mod_word[user_wr_bit] = user_wr_val;
+        if (active_buf) begin
+            gb_wr_addr <= user_wr_addr;
+            gb_wr_data <= mod_word;
+            gb_wr_en   <= 1;
+        end else begin
+            ga_wr_addr <= user_wr_addr;
+            ga_wr_data <= mod_word;
+            ga_wr_en   <= 1;
+        end
+        gen_state <= S_IDLE;
+    end
+
+    default: gen_state <= S_IDLE;
     endcase
 end
 
