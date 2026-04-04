@@ -9,11 +9,25 @@
         "address": "0x00000000",
         "defaultval": "0x01",
         "options": [
-          {"value": "0x00", "name": "Slow"},
-          {"value": "0x01", "name": "Normal"},
-          {"value": "0x02", "name": "Fast"},
-          {"value": "0x03", "name": "Max"}
-        ]
+          {
+            "value": "0x00",
+            "name": "Slow"
+          },
+          {
+            "value": "0x01",
+            "name": "Normal"
+          },
+          {
+            "value": "0x02",
+            "name": "Fast"
+          },
+          {
+            "value": "0x03",
+            "name": "Max"
+          }
+        ],
+        "enabled": true,
+        "persist": true
       },
       {
         "id": "0x01",
@@ -22,14 +36,37 @@
         "address": "0x00000004",
         "defaultval": "0x00",
         "options": [
-          {"value": "0x00", "name": "Green Phosphor"},
-          {"value": "0x01", "name": "Amber Phosphor"},
-          {"value": "0x02", "name": "White on Black"},
-          {"value": "0x03", "name": "Black on White"},
-          {"value": "0x04", "name": "Cyan"},
-          {"value": "0x05", "name": "Pink"},
-          {"value": "0x06", "name": "Yellow"}
-        ]
+          {
+            "value": "0x00",
+            "name": "Green Phosphor"
+          },
+          {
+            "value": "0x01",
+            "name": "Amber Phosphor"
+          },
+          {
+            "value": "0x02",
+            "name": "White on Black"
+          },
+          {
+            "value": "0x03",
+            "name": "Black on White"
+          },
+          {
+            "value": "0x04",
+            "name": "Cyan"
+          },
+          {
+            "value": "0x05",
+            "name": "Pink"
+          },
+          {
+            "value": "0x06",
+            "name": "Yellow"
+          }
+        ],
+        "enabled": true,
+        "persist": true
       },
       {
         "id": "0x02",
@@ -38,9 +75,17 @@
         "address": "0x00000008",
         "defaultval": "0x00",
         "options": [
-          {"value": "0x00", "name": "Off"},
-          {"value": "0x01", "name": "On"}
-        ]
+          {
+            "value": "0x00",
+            "name": "Off"
+          },
+          {
+            "value": "0x01",
+            "name": "On"
+          }
+        ],
+        "enabled": true,
+        "persist": true
       },
       {
         "id": "0x03",
@@ -49,9 +94,17 @@
         "address": "0x0000000C",
         "defaultval": "0x00",
         "options": [
-          {"value": "0x00", "name": "Wrap (Toroidal)"},
-          {"value": "0x01", "name": "Dead Edges"}
-        ]
+          {
+            "value": "0x00",
+            "name": "Wrap (Toroidal)"
+          },
+          {
+            "value": "0x01",
+            "name": "Dead Edges"
+          }
+        ],
+        "enabled": true,
+        "persist": true
       },
       {
         "id": "0x04",
@@ -60,11 +113,25 @@
         "address": "0x00000010",
         "defaultval": "0x02",
         "options": [
-          {"value": "0x00", "name": "Sparse"},
-          {"value": "0x01", "name": "Light"},
-          {"value": "0x02", "name": "Medium"},
-          {"value": "0x03", "name": "Dense"}
-        ]
+          {
+            "value": "0x00",
+            "name": "Sparse"
+          },
+          {
+            "value": "0x01",
+            "name": "Light"
+          },
+          {
+            "value": "0x02",
+            "name": "Medium"
+          },
+          {
+            "value": "0x03",
+            "name": "Dense"
+          }
+        ],
+        "enabled": true,
+        "persist": true
       }
     ]
   }
