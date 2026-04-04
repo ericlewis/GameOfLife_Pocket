@@ -156,39 +156,53 @@ wire       cfg_grid_lines  = status[16];     // reg 2: grid lines
 wire       cfg_wrap        = status[24];     // reg 3: edge mode
 wire [1:0] cfg_random_dens = status[33:32];  // reg 4: randomize density
 
-// ======== Clock: template PLL (12.288 MHz + 90° phase) ========
+// ======== Clock: PLL for 800x720 video ========
+// Need ~50 MHz pixel clock for 800x720@60Hz
+// Use inline altera_pll since template PLL is 12.288 MHz
 wire clk_core, clk_core_90;
-mf_pllbase pll_inst(
-    .refclk(clk_74a), .rst(1'b0),
-    .outclk_0(clk_core), .outclk_1(clk_core_90),
-    .locked(pll_core_locked)
+
+altera_pll #(
+    .fractional_vco_multiplier("false"),
+    .reference_clock_frequency("74.25 MHz"),
+    .operation_mode("direct"),
+    .number_of_clocks(2),
+    .output_clock_frequency0("49.500000 MHz"),
+    .phase_shift0("0 ps"),
+    .output_clock_frequency1("49.500000 MHz"),
+    .phase_shift1("5050 ps"),  // ~90 degrees at 49.5 MHz
+    .pll_type("General"),
+    .pll_subtype("General")
+) pll_inst (
+    .refclk(clk_74a),
+    .rst(1'b0),
+    .outclk({clk_core_90, clk_core}),
+    .locked(pll_core_locked),
+    .fboutclk(),
+    .fbclk(1'b0),
+    .reconfig_to_pll(64'd0),
+    .reconfig_from_pll()
 );
 
 // ======== Grid Parameters ========
-// 160x120 cells, displayed at 2x2 pixels = 320x240
-localparam GW     = 160;
-localparam GH     = 120;
-localparam WCOLS  = GW / 16;  // 10 words per row
-localparam WORDS  = WCOLS * GH; // 1200 words per grid
+// 800x720 cells, 1:1 pixel mapping
+localparam GW     = 800;
+localparam GH     = 720;
+localparam WCOLS  = GW / 16;  // 50 words per row
+localparam WORDS  = WCOLS * GH; // 36000 words per grid
 
 // ======== Dual-Port BRAM — Grid A & Grid B ========
-// Structured for M10K inference: 1 read addr + 1 write addr per clock
-//
-// Port A = read (video during active, generation during vblank)
-// Port B = write (generation writes during vblank, user edits during active)
-
 reg [15:0] grid_a [0:WORDS-1];
 reg [15:0] grid_b [0:WORDS-1];
 
 // Grid A read port
-reg [10:0] ga_rd_addr;
+reg [15:0] ga_rd_addr;
 reg [15:0] ga_rd_data;
 always @(posedge clk_core) begin
     ga_rd_data <= grid_a[ga_rd_addr];
 end
 
 // Grid A write port
-reg [10:0] ga_wr_addr;
+reg [15:0] ga_wr_addr;
 reg [15:0] ga_wr_data;
 reg        ga_wr_en;
 always @(posedge clk_core) begin
@@ -196,38 +210,38 @@ always @(posedge clk_core) begin
 end
 
 // Grid B read port
-reg [10:0] gb_rd_addr;
+reg [15:0] gb_rd_addr;
 reg [15:0] gb_rd_data;
 always @(posedge clk_core) begin
     gb_rd_data <= grid_b[gb_rd_addr];
 end
 
 // Grid B write port
-reg [10:0] gb_wr_addr;
+reg [15:0] gb_wr_addr;
 reg [15:0] gb_wr_data;
 reg        gb_wr_en;
 always @(posedge clk_core) begin
     if (gb_wr_en) grid_b[gb_wr_addr] <= gb_wr_data;
 end
 
-reg active_buf = 0; // 0 = grid_a is current display, 1 = grid_b
+reg active_buf = 0;
 
-// ======== Video Timing (320x240 @ ~60Hz from 12.288 MHz) ========
-// H: 400 total (320 active + 80 blanking)
-// V: 512 total (240 active + 272 blanking)
-// Frame rate: 12288000 / (400*512) = ~60 Hz
-localparam H_ACTIVE = 10'd320;
-localparam H_FP     = 10'd8;
-localparam H_SYNC   = 10'd32;
-localparam H_BP     = 10'd40;
-localparam H_TOTAL  = H_ACTIVE + H_FP + H_SYNC + H_BP; // 400
-localparam V_ACTIVE = 10'd240;
-localparam V_FP     = 10'd3;
-localparam V_SYNC   = 10'd6;
-localparam V_BP     = 10'd263;
-localparam V_TOTAL  = V_ACTIVE + V_FP + V_SYNC + V_BP; // 512
+// ======== Video Timing (800x720 @ ~60Hz from 49.5 MHz) ========
+// H: 1024 total (800 active + 224 blanking)
+// V: 806 total (720 active + 86 blanking)
+// Frame rate: 49500000 / (1024*806) = ~60 Hz
+localparam H_ACTIVE = 11'd800;
+localparam H_FP     = 11'd40;
+localparam H_SYNC   = 11'd128;
+localparam H_BP     = 11'd56;
+localparam H_TOTAL  = H_ACTIVE + H_FP + H_SYNC + H_BP; // 1024
+localparam V_ACTIVE = 11'd720;
+localparam V_FP     = 11'd3;
+localparam V_SYNC   = 11'd6;
+localparam V_BP     = 11'd77;
+localparam V_TOTAL  = V_ACTIVE + V_FP + V_SYNC + V_BP;  // 806
 
-reg [9:0] h_cnt = 0, v_cnt = 0;
+reg [10:0] h_cnt = 0, v_cnt = 0;
 wire h_active = (h_cnt < H_ACTIVE);
 wire v_active = (v_cnt < V_ACTIVE);
 wire h_sync   = (h_cnt >= H_ACTIVE + H_FP) && (h_cnt < H_ACTIVE + H_FP + H_SYNC);
@@ -248,10 +262,10 @@ always @(posedge clk_core) begin
 end
 
 // ======== Video Display ========
-// Each cell is 2x2 pixels. Cell (cx, cy) maps to pixels (cx*2, cy*2)..(cx*2+1, cy*2+1)
-wire [7:0] pixel_x = h_cnt[8:1]; // 0..159 cell X (h_cnt / 2)
-wire [6:0] pixel_y = v_cnt[7:1]; // 0..119 cell Y (v_cnt / 2)
-wire [10:0] vid_word_addr = pixel_y * WCOLS + pixel_x[7:4];
+// 1:1 pixel = cell mapping (800x720)
+wire [9:0] pixel_x = h_cnt[9:0]; // 0..799
+wire [9:0] pixel_y = v_cnt[9:0]; // 0..719
+wire [15:0] vid_word_addr = pixel_y * WCOLS + pixel_x[9:4];
 wire [3:0]  vid_bit = pixel_x[3:0];
 
 // Video read: address is muxed in the generation engine below.
@@ -273,11 +287,11 @@ end
 wire cell_alive = vid_word[vid_bit];
 
 // Cursor display
-reg [7:0] cur_x = 80;  // cell coordinates (0..159)
-reg [6:0] cur_y = 60;  // cell coordinates (0..119)
+reg [9:0] cur_x = 400;  // cell coordinates (0..799)
+reg [9:0] cur_y = 360;  // cell coordinates (0..719)
 // Delayed pixel coords to match vid_word pipeline
-reg [7:0] disp_cx;
-reg [6:0] disp_cy;
+reg [9:0] disp_cx;
+reg [9:0] disp_cy;
 always @(posedge clk_core) begin
     disp_cx <= pixel_x;
     disp_cy <= pixel_y;
@@ -300,7 +314,7 @@ always @(*) begin
     endcase
 end
 
-// Grid lines: 1px line every 8 cells (16 pixels)
+// Grid lines: 1px line every 16 cells (16 pixels at 1:1)
 wire on_grid = cfg_grid_lines &&
     ((h_cnt[3:0] == 4'd0) || (v_cnt[3:0] == 4'd0));
 // Grid color: slightly brighter than background
@@ -332,7 +346,7 @@ wire [15:0] key_press = keys & ~prev_keys;
 
 // User cell edit request (from input, applied via BRAM write port)
 reg        user_wr_pending = 0;
-reg [10:0] user_wr_addr;
+reg [15:0] user_wr_addr;
 reg [3:0]  user_wr_bit;
 reg        user_wr_val;
 
@@ -350,10 +364,10 @@ always @(posedge clk_core) begin
 
     // Cursor movement (throttled ~46 Hz at 12.288 MHz)
     if (move_timer == 0) begin
-        if (keys[0]) cur_y <= (cur_y == 0)    ? 7'(GH-1) : cur_y - 7'd1; // up
-        if (keys[1]) cur_y <= (cur_y == GH-1) ? 7'd0     : cur_y + 7'd1; // down
-        if (keys[2]) cur_x <= (cur_x == 0)    ? 8'(GW-1) : cur_x - 8'd1; // left
-        if (keys[3]) cur_x <= (cur_x == GW-1) ? 8'd0     : cur_x + 8'd1; // right
+        if (keys[0]) cur_y <= (cur_y == 0)       ? 10'(GH-1) : cur_y - 10'd1; // up
+        if (keys[1]) cur_y <= (cur_y == GH-1)  ? 10'd0     : cur_y + 10'd1; // down
+        if (keys[2]) cur_x <= (cur_x == 0)     ? 10'(GW-1) : cur_x - 10'd1; // left
+        if (keys[3]) cur_x <= (cur_x == GW-1)  ? 10'd0     : cur_x + 10'd1; // right
     end
 end
 
@@ -379,12 +393,12 @@ localparam [3:0] S_IDLE      = 0,
 // cfg_speed: 0=slow(skip 15), 1=normal(skip 3), 2=fast(skip 0), 3=max(every vblank)
 reg [3:0] gen_frame_skip = 0;
 reg [3:0] gen_state = S_IDLE;
-reg [6:0]  gen_row;        // current row being processed (0..GH-1)
-reg [3:0]  gen_col;        // current word column (0..WCOLS-1)
-reg [3:0]  load_col;       // column counter for row loading
+reg [9:0]  gen_row;        // current row being processed (0..GH-1)
+reg [5:0]  gen_col;        // current word column (0..WCOLS-1)
+reg [5:0]  load_col;       // column counter for row loading
 reg [1:0]  load_phase;     // which row we're loading (0=prev, 1=curr, 2=next)
 
-// Row buffers: 10 words of 16 bits each
+// Row buffers: WCOLS words of 16 bits each
 reg [15:0] row_prev [0:WCOLS-1];
 reg [15:0] row_curr [0:WCOLS-1];
 reg [15:0] row_next [0:WCOLS-1];
