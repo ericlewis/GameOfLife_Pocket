@@ -293,6 +293,14 @@ reg [10:0] user_wr_addr;
 reg [3:0]  user_wr_bit;
 reg        user_wr_val;
 
+// Input edge detection only — actual req flags set in gen engine always block
+wire input_step_press     = key_press[6];
+wire input_clear_press    = key_press[15];
+wire input_randomize_press = key_press[14];
+wire input_toggle_run     = key_press[7];
+wire input_place          = keys[4] & ~user_wr_pending;
+wire input_erase          = keys[5] & ~user_wr_pending;
+
 always @(posedge clk_core) begin
     prev_keys <= keys;
     move_timer <= move_timer + 1'd1;
@@ -304,29 +312,6 @@ always @(posedge clk_core) begin
         if (keys[2]) cur_x <= (cur_x == 0)    ? 8'(GW-1) : cur_x - 8'd1; // left
         if (keys[3]) cur_x <= (cur_x == GW-1) ? 8'd0     : cur_x + 8'd1; // right
     end
-
-    // Place cell (A) / Erase cell (B)
-    if ((keys[4] || keys[5]) && !user_wr_pending) begin
-        user_wr_pending <= 1;
-        user_wr_addr <= cur_y * WCOLS + (cur_x >> 4);
-        user_wr_bit  <= cur_x[3:0];
-        user_wr_val  <= keys[4]; // A=1, B=0
-    end
-
-    // Step (X)
-    if (key_press[6]) step_req <= 1;
-
-    // Run/Pause (Y)
-    if (key_press[7]) running <= ~running;
-
-    // Clear (Start)
-    if (key_press[15]) begin
-        running <= 0;
-        clear_req <= 1;
-    end
-
-    // Randomize (Select)
-    if (key_press[14]) randomize_req <= 1;
 end
 
 // ======== Generation Engine ========
@@ -418,6 +403,18 @@ always @(posedge clk_core) begin
     // Generation states override this when they need to read from BRAM
     if (active_buf) gb_rd_addr <= vid_word_addr;
     else            ga_rd_addr <= vid_word_addr;
+
+    // Capture input events (from combinational wires set by input block)
+    if (input_step_press)      step_req <= 1;
+    if (input_clear_press)     begin clear_req <= 1; running <= 0; end
+    if (input_randomize_press) randomize_req <= 1;
+    if (input_toggle_run)      running <= ~running;
+    if (input_place || input_erase) begin
+        user_wr_pending <= 1;
+        user_wr_addr <= cur_y * WCOLS + (cur_x >> 4);
+        user_wr_bit  <= cur_x[3:0];
+        user_wr_val  <= input_place;
+    end
 
     case (gen_state)
     S_IDLE: begin
