@@ -109,7 +109,7 @@ core_bridge_cmd icb(
     .bridge_endian_little(bridge_endian_little),
     .bridge_addr(bridge_addr), .bridge_rd(bridge_rd), .bridge_rd_data(cmd_bridge_rd_data),
     .bridge_wr(bridge_wr), .bridge_wr_data(bridge_wr_data),
-    .status_boot_done(pll_core_locked_s), .status_setup_done(pll_core_locked_s), .status_running(reset_n),
+    .status_boot_done(pll_core_locked_s), .status_setup_done(pll_core_locked_s), .status_running(pll_core_locked_s),
     .dataslot_requestread(dataslot_requestread), .dataslot_requestread_id(dataslot_requestread_id),
     .dataslot_requestread_ack(1'b1), .dataslot_requestread_ok(1'b1),
     .dataslot_requestwrite(dataslot_requestwrite), .dataslot_requestwrite_id(dataslot_requestwrite_id),
