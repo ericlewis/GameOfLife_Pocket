@@ -17,11 +17,13 @@ jobs:
           python3 pocket/reverse_bitstream.py \
             pocket/output_files/GameOfLife_Pocket.rbf pocket/output_files/bitstream.rbf_r
       - run: |
-          mkdir -p release/Cores/ericlewis.GameOfLife
-          cp pocket/output_files/bitstream.rbf_r release/Cores/ericlewis.GameOfLife/
-          cp pkg/Cores/ericlewis.GameOfLife/*.json release/Cores/ericlewis.GameOfLife/
+          mkdir -p release/Cores/ericlewis.Life
+          mkdir -p release/Platforms
+          cp pocket/output_files/bitstream.rbf_r release/Cores/ericlewis.Life/
+          cp pkg/Cores/ericlewis.Life/*.json release/Cores/ericlewis.Life/
+          cp pkg/Platforms/*.json release/Platforms/
       - uses: actions/upload-artifact@v4
         with:
-          name: ericlewis.GameOfLife-pocket
+          name: ericlewis.Life-pocket
           path: release/
           retention-days: 30
