@@ -1,1 +1,71 @@
-{"interact":{"magic":"APF_VER_1","variables":[]}}
+{
+  "interact": {
+    "magic": "APF_VER_1",
+    "variables": [
+      {
+        "id": "0x00",
+        "name": "Speed",
+        "type": "list",
+        "address": "0x00000000",
+        "defaultval": "0x01",
+        "options": [
+          {"value": "0x00", "name": "Slow"},
+          {"value": "0x01", "name": "Normal"},
+          {"value": "0x02", "name": "Fast"},
+          {"value": "0x03", "name": "Max"}
+        ]
+      },
+      {
+        "id": "0x01",
+        "name": "Color Scheme",
+        "type": "list",
+        "address": "0x00000004",
+        "defaultval": "0x00",
+        "options": [
+          {"value": "0x00", "name": "Green Phosphor"},
+          {"value": "0x01", "name": "Amber Phosphor"},
+          {"value": "0x02", "name": "White on Black"},
+          {"value": "0x03", "name": "Black on White"},
+          {"value": "0x04", "name": "Cyan"},
+          {"value": "0x05", "name": "Pink"},
+          {"value": "0x06", "name": "Yellow"}
+        ]
+      },
+      {
+        "id": "0x02",
+        "name": "Grid Lines",
+        "type": "list",
+        "address": "0x00000008",
+        "defaultval": "0x00",
+        "options": [
+          {"value": "0x00", "name": "Off"},
+          {"value": "0x01", "name": "On"}
+        ]
+      },
+      {
+        "id": "0x03",
+        "name": "Edge Mode",
+        "type": "list",
+        "address": "0x0000000C",
+        "defaultval": "0x00",
+        "options": [
+          {"value": "0x00", "name": "Wrap (Toroidal)"},
+          {"value": "0x01", "name": "Dead Edges"}
+        ]
+      },
+      {
+        "id": "0x04",
+        "name": "Randomize Density",
+        "type": "list",
+        "address": "0x00000010",
+        "defaultval": "0x02",
+        "options": [
+          {"value": "0x00", "name": "Sparse"},
+          {"value": "0x01", "name": "Light"},
+          {"value": "0x02", "name": "Medium"},
+          {"value": "0x03", "name": "Dense"}
+        ]
+      }
+    ]
+  }
+}

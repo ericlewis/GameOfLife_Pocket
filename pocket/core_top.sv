@@ -76,10 +76,12 @@ assign sram_a=0; assign sram_dq={16{1'bZ}};
 assign sram_oe_n=1; assign sram_we_n=1; assign sram_ub_n=1; assign sram_lb_n=1;
 assign dbg_tx=1'bZ; assign user1=1'bZ; assign aux_scl=1'bZ; assign vpll_feed=1'bZ;
 
-// ======== Bridge (minimal) ========
+// ======== Bridge ========
 wire [31:0] cmd_bridge_rd_data;
+wire [31:0] interact_bridge_rd_data;
 always @(*) begin
     casex(bridge_addr)
+    32'h00xxxxxx: bridge_rd_data = interact_bridge_rd_data;
     32'hF8xxxxxx: bridge_rd_data = cmd_bridge_rd_data;
     default:      bridge_rd_data = 0;
     endcase
@@ -133,6 +135,26 @@ always @(posedge clk_74a) begin
     target_dataslot_read <= 0; target_dataslot_write <= 0;
     target_dataslot_getfile <= 0; target_dataslot_openfile <= 0;
 end
+
+// ======== Interact Settings ========
+wire [127:0] status;
+
+bridge_interact #(.NUM_REGS(8)) interact_bridge (
+    .clk_74a(clk_74a), .clk_sys(clk_core),
+    .bridge_addr(bridge_addr),
+    .bridge_wr(bridge_wr & (bridge_addr[31:24] == 8'h00)),
+    .bridge_wr_data(bridge_wr_data),
+    .bridge_rd(bridge_rd & (bridge_addr[31:24] == 8'h00)),
+    .bridge_rd_data(interact_bridge_rd_data),
+    .status(status)
+);
+
+// Settings from interact menu (direct mapping: reg N → status[N*8+7:N*8])
+wire [1:0] cfg_speed       = status[1:0];    // reg 0: speed
+wire [2:0] cfg_color       = status[10:8];   // reg 1: color scheme
+wire       cfg_grid_lines  = status[16];     // reg 2: grid lines
+wire       cfg_wrap        = status[24];     // reg 3: edge mode
+wire [1:0] cfg_random_dens = status[33:32];  // reg 4: randomize density
 
 // ======== Clock: template PLL (12.288 MHz + 90° phase) ========
 wire clk_core, clk_core_90;
@@ -263,7 +285,26 @@ end
 
 wire on_cursor = (disp_cx == cur_x) && (disp_cy == cur_y);
 
-wire [23:0] cell_color   = cell_alive ? 24'h00FF88 : 24'h001100;
+// Color schemes from interact menu
+reg [23:0] cell_fg, cell_bg;
+always @(*) begin
+    case (cfg_color)
+    3'd0: begin cell_fg = 24'h00FF88; cell_bg = 24'h001100; end // Green phosphor
+    3'd1: begin cell_fg = 24'hFFAA00; cell_bg = 24'h110800; end // Amber phosphor
+    3'd2: begin cell_fg = 24'hFFFFFF; cell_bg = 24'h000000; end // White on black
+    3'd3: begin cell_fg = 24'h000000; cell_bg = 24'hFFFFFF; end // Black on white
+    3'd4: begin cell_fg = 24'h00CCFF; cell_bg = 24'h000811; end // Cyan
+    3'd5: begin cell_fg = 24'hFF4488; cell_bg = 24'h110011; end // Pink
+    3'd6: begin cell_fg = 24'hFFFF00; cell_bg = 24'h0A0A00; end // Yellow
+    default: begin cell_fg = 24'h00FF88; cell_bg = 24'h001100; end
+    endcase
+end
+
+// Grid lines (1px every 2 cells = every 4 pixels when cfg_grid_lines)
+wire on_grid = cfg_grid_lines && ((h_cnt[2:0] == 3'd0) || (v_cnt[2:0] == 3'd0));
+wire [23:0] grid_color = {cell_bg[23:17] + 1'd1, cell_bg[16], cell_bg[15:9] + 1'd1, cell_bg[8], cell_bg[7:1] + 1'd1, cell_bg[0]};
+
+wire [23:0] cell_color   = cell_alive ? cell_fg : (on_grid ? grid_color : cell_bg);
 wire [23:0] cursor_color = 24'hFFFFFF;
 
 assign video_rgb = vid_de_r ? (on_cursor ? cursor_color : cell_color) : 24'd0;
@@ -332,7 +373,10 @@ localparam [3:0] S_IDLE      = 0,
                  S_USER_RD   = 9,  // Read word for user edit
                  S_USER_WR   = 10; // Write modified word
 
-reg [3:0]  gen_state = S_IDLE;
+// Speed control: skip N frames between generations
+// cfg_speed: 0=slow(skip 15), 1=normal(skip 3), 2=fast(skip 0), 3=max(every vblank)
+reg [3:0] gen_frame_skip = 0;
+reg [3:0] gen_state = S_IDLE;
 reg [6:0]  gen_row;        // current row being processed (0..GH-1)
 reg [3:0]  gen_col;        // current word column (0..WCOLS-1)
 reg [3:0]  load_col;       // column counter for row loading
@@ -347,6 +391,19 @@ reg [15:0] row_next [0:WCOLS-1];
 reg [15:0] lfsr = 16'hACE1;
 always @(posedge clk_core)
     lfsr <= {lfsr[14:0], lfsr[15] ^ lfsr[14] ^ lfsr[12] ^ lfsr[3]};
+
+// Randomize density control (combinational)
+wire [15:0] lfsr_rot1 = {lfsr[14:0], lfsr[15]};
+wire [15:0] lfsr_rot2 = {lfsr[13:0], lfsr[15:14]};
+reg  [15:0] rand_word;
+always @(*) begin
+    case (cfg_random_dens)
+    2'd0: rand_word = lfsr & lfsr_rot1 & lfsr_rot2; // ~12%
+    2'd1: rand_word = lfsr & lfsr_rot1;              // ~25%
+    2'd2: rand_word = lfsr;                           // ~50%
+    2'd3: rand_word = lfsr | lfsr_rot1;               // ~75%
+    endcase
+end
 
 // Compute 16 cells in parallel from 3 rows of data
 // For word column C, we need words C-1, C, C+1 from each of the 3 rows
@@ -436,7 +493,10 @@ always @(posedge clk_core) begin
             if (active_buf) gb_rd_addr <= user_wr_addr;
             else            ga_rd_addr <= user_wr_addr;
         end
-        else if ((running || step_req) && in_vblank && v_cnt == V_ACTIVE) begin
+        else if (running && in_vblank && v_cnt == V_ACTIVE && gen_frame_skip > 0) begin
+            gen_frame_skip <= gen_frame_skip - 1'd1;
+        end
+        else if ((running || step_req) && in_vblank && v_cnt == V_ACTIVE && (gen_frame_skip == 0 || step_req)) begin
             // Start generation at first vblank line
             step_req <= 0;
             gen_row <= 0;
@@ -561,6 +621,13 @@ always @(posedge clk_core) begin
 
     S_SWAP: begin
         active_buf <= ~active_buf;
+        // Reload frame skip counter based on speed setting
+        case (cfg_speed)
+        2'd0: gen_frame_skip <= 4'd15; // Slow (~4 gen/sec)
+        2'd1: gen_frame_skip <= 4'd3;  // Normal (~15 gen/sec)
+        2'd2: gen_frame_skip <= 4'd0;  // Fast (~60 gen/sec)
+        2'd3: gen_frame_skip <= 4'd0;  // Max (same, limited by vblank)
+        endcase
         gen_state <= S_IDLE;
     end
 
@@ -585,14 +652,16 @@ always @(posedge clk_core) begin
     end
 
     // ---- Randomize current grid ----
+    // Density: AND multiple LFSR bits to reduce probability of live cells
+    // 0=sparse(~6%), 1=light(~25%), 2=medium(~50%), 3=dense(~75%)
     S_RANDOM: begin
         if (active_buf) begin
             gb_wr_addr <= gen_row * WCOLS + gen_col;
-            gb_wr_data <= lfsr;
+            gb_wr_data <= rand_word;  // density-controlled
             gb_wr_en   <= 1;
         end else begin
             ga_wr_addr <= gen_row * WCOLS + gen_col;
-            ga_wr_data <= lfsr;
+            ga_wr_data <= rand_word;  // density-controlled
             ga_wr_en   <= 1;
         end
 
