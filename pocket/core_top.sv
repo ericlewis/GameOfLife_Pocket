@@ -300,9 +300,11 @@ always @(*) begin
     endcase
 end
 
-// Grid lines (1px every 2 cells = every 4 pixels when cfg_grid_lines)
-wire on_grid = cfg_grid_lines && ((h_cnt[2:0] == 3'd0) || (v_cnt[2:0] == 3'd0));
-wire [23:0] grid_color = {cell_bg[23:17] + 1'd1, cell_bg[16], cell_bg[15:9] + 1'd1, cell_bg[8], cell_bg[7:1] + 1'd1, cell_bg[0]};
+// Grid lines: 1px line every 8 cells (16 pixels)
+wire on_grid = cfg_grid_lines &&
+    ((h_cnt[3:0] == 4'd0) || (v_cnt[3:0] == 4'd0));
+// Grid color: slightly brighter than background
+wire [23:0] grid_color = {cell_bg[23:16] | 8'h18, cell_bg[15:8] | 8'h18, cell_bg[7:0] | 8'h18};
 
 wire [23:0] cell_color   = cell_alive ? cell_fg : (on_grid ? grid_color : cell_bg);
 wire [23:0] cursor_color = 24'hFFFFFF;
@@ -623,10 +625,10 @@ always @(posedge clk_core) begin
         active_buf <= ~active_buf;
         // Reload frame skip counter based on speed setting
         case (cfg_speed)
-        2'd0: gen_frame_skip <= 4'd15; // Slow (~4 gen/sec)
-        2'd1: gen_frame_skip <= 4'd3;  // Normal (~15 gen/sec)
-        2'd2: gen_frame_skip <= 4'd0;  // Fast (~60 gen/sec)
-        2'd3: gen_frame_skip <= 4'd0;  // Max (same, limited by vblank)
+        2'd0: gen_frame_skip <= 4'd14; // Slow (~4 gen/sec)
+        2'd1: gen_frame_skip <= 4'd5;  // Normal (~10 gen/sec)
+        2'd2: gen_frame_skip <= 4'd1;  // Fast (~30 gen/sec)
+        2'd3: gen_frame_skip <= 4'd0;  // Max (~60 gen/sec)
         endcase
         gen_state <= S_IDLE;
     end
