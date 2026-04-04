@@ -232,18 +232,13 @@ wire [6:0] pixel_y = v_cnt[7:1]; // 0..119 cell Y (v_cnt / 2)
 wire [10:0] vid_word_addr = pixel_y * WCOLS + pixel_x[7:4];
 wire [3:0]  vid_bit = pixel_x[3:0];
 
-// Video read: drive read address for the current buffer
-// Read happens on BRAM read port — 1 cycle latency
+// Video read: address is muxed in the generation engine below.
+// During active display, gen engine is idle and drives vid_word_addr.
+// During vblank, gen engine drives its own addresses (video doesn't need data).
 reg [15:0] vid_word;
 reg        vid_de_r, vid_hs_r, vid_vs_r;
 
 always @(posedge clk_core) begin
-    // Pipeline: set read address, get data next cycle
-    if (h_active && v_active) begin
-        if (active_buf) gb_rd_addr <= vid_word_addr;
-        else            ga_rd_addr <= vid_word_addr;
-    end
-
     // Latch read data (1 cycle behind address)
     vid_word <= active_buf ? gb_rd_data : ga_rd_data;
 
@@ -418,6 +413,11 @@ reg [15:0] user_rd_word;
 always @(posedge clk_core) begin
     ga_wr_en <= 0;
     gb_wr_en <= 0;
+
+    // Default: drive BRAM read address for video display
+    // Generation states override this when they need to read from BRAM
+    if (active_buf) gb_rd_addr <= vid_word_addr;
+    else            ga_rd_addr <= vid_word_addr;
 
     case (gen_state)
     S_IDLE: begin
